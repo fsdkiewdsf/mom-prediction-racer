@@ -14,6 +14,9 @@
 //   * 30-minute per-symbol order cooldown and at most 24 orders/day.
 //   * Daily loss halt: after a 3% equity drop from the UTC day start, no new
 //     buys for the rest of the day (exits still allowed).
+//   * Peak-drawdown circuit breaker: position size halves once equity is 2%
+//     below its running peak, and new buys stop entirely at 4% below peak,
+//     so a losing streak shrinks exposure instead of averaging into it.
 // Every order is tagged client_order_id "mf1.<commit8>.<n>" (RACE_COMMIT8 env),
 // CT_API_KEY is read only from the environment, and DRY_RUN=1 prints the plan
 // (or would-be orders) without placing anything.
@@ -66,6 +69,8 @@ const TAKE_PROFIT_PRICE = 0.88;
 const ORDER_COOLDOWN_MS = 30 * 60_000;
 const MAX_ORDERS_PER_DAY = 24;
 const DAILY_LOSS_HALT_FRAC = 0.03;
+const DRAWDOWN_HALVE_FRAC = 0.02;
+const DRAWDOWN_HALT_FRAC = 0.04;
 const MIN_TRADE_FRAC = 0.004;
 // A contract picked on any day of the seven-day race ends after it.
 const MIN_DAYS_TO_END = 8;
@@ -288,8 +293,14 @@ async function step(state) {
     state.dayStartEquity = equity;
     state.ordersToday = 0;
   }
-  const buysHalted = equity < state.dayStartEquity * (1 - DAILY_LOSS_HALT_FRAC);
-  if (buysHalted) console.warn(`[${new Date().toISOString()}] daily loss halt active: equity ${equity.toFixed(2)} vs day start ${state.dayStartEquity.toFixed(2)}; exits only`);
+  state.peakEquity = Math.max(state.peakEquity, equity);
+  const drawdown = 1 - equity / state.peakEquity;
+  const dailyHalt = equity < state.dayStartEquity * (1 - DAILY_LOSS_HALT_FRAC);
+  const drawdownHalt = drawdown >= DRAWDOWN_HALT_FRAC;
+  const buysHalted = dailyHalt || drawdownHalt;
+  // Size down into a drawdown before the hard halt: half size past -2% from peak.
+  const effectiveMaxPosFrac = drawdown >= DRAWDOWN_HALVE_FRAC ? state.maxPosFrac / 2 : state.maxPosFrac;
+  if (buysHalted) console.warn(`[${new Date().toISOString()}] buy halt active (${dailyHalt ? 'daily loss' : 'peak drawdown'}): equity ${equity.toFixed(2)}, day start ${state.dayStartEquity.toFixed(2)}, peak ${state.peakEquity.toFixed(2)}; exits only`);
   const positions = new Map(
     (posList.items ?? []).map((p) => [
       String(p.symbol),
@@ -339,7 +350,7 @@ async function step(state) {
     if (signal === null) continue; // Just started: hold what is open until there is a signal.
     const unitValue = price * UNIT_MULTIPLIER;
     const currentValue = pos.qty * unitValue;
-    const targetNotional = signal > 0 ? equity * state.maxPosFrac : 0;
+    const targetNotional = signal > 0 ? equity * effectiveMaxPosFrac : 0;
     const deltaNotional = targetNotional - currentValue;
     if (Math.abs(deltaNotional) < equity * MIN_TRADE_FRAC) continue;
     if (deltaNotional > 0) {
@@ -413,7 +424,7 @@ async function main() {
     console.log(`[dry-run] api=${baseUrl} asset_class=${ASSET_CLASS} tif=${TIME_IN_FORCE}`);
     console.log(`[dry-run] up to ${PICKS} contracts priced ${PICK_MIN_PRICE}-${PICK_MAX_PRICE} (spread <= ${PICK_MAX_SPREAD}), each <= 5% of equity`);
     console.log(`[dry-run] momentum 6-vs-20, threshold ${SIGNAL_THRESHOLD}; stop-loss ${STOP_LOSS_PRICE}, take-profit ${TAKE_PROFIT_PRICE}`);
-    console.log(`[dry-run] cooldown ${ORDER_COOLDOWN_MS / 60000}min/symbol, max ${MAX_ORDERS_PER_DAY} orders/day, daily loss halt at -${DAILY_LOSS_HALT_FRAC * 100}%`);
+    console.log(`[dry-run] cooldown ${ORDER_COOLDOWN_MS / 60000}min/symbol, max ${MAX_ORDERS_PER_DAY} orders/day, daily loss halt at -${DAILY_LOSS_HALT_FRAC * 100}%, size halves at -${DRAWDOWN_HALVE_FRAC * 100}% from peak, buys halt at -${DRAWDOWN_HALT_FRAC * 100}%`);
     console.log('[dry-run] orders would be tagged client_order_id=mf1.<RACE_COMMIT8>.<n>; set CT_API_KEY and RACE_COMMIT8 to run live');
     return;
   }
@@ -452,6 +463,7 @@ async function main() {
     lastOrderAt: new Map(),
     dayKey: '',
     dayStartEquity: 0,
+    peakEquity: 0,
     ordersToday: 0,
     seq: Math.floor(Date.now() / 1000),
     history: new Map(),
