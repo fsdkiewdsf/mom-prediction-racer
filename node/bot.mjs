@@ -67,6 +67,9 @@ const PICK_MAX_SPREAD = 0.03;
 const STOP_LOSS_PRICE = 0.22;
 const TAKE_PROFIT_PRICE = 0.88;
 const ORDER_COOLDOWN_MS = 30 * 60_000;
+// Floor on the gap between any two orders (across symbols), so one cycle can
+// never burst several orders at the API at once; forced exits are exempt.
+const MIN_ORDER_GAP_MS = 5_000;
 const MAX_ORDERS_PER_DAY = 24;
 const DAILY_LOSS_HALT_FRAC = 0.03;
 const DRAWDOWN_HALVE_FRAC = 0.02;
@@ -78,6 +81,9 @@ const DAY_MS = 86_400_000;
 // How many of Polymarket's most traded markets are searched for a contract, and how long until one not found is looked for again.
 const MARKETS_READ = 500;
 const LOOKUP_MS = 900_000;
+
+/** ISO timestamp prefix shared by log lines, so race logs line up across restarts. */
+const stamp = () => new Date().toISOString();
 
 function requiredEnv(names) {
   for (const name of names) {
@@ -361,6 +367,7 @@ async function step(state) {
     }
     const lastOrderAt = state.lastOrderAt.get(symbol) ?? 0;
     if (!forcedExit && Date.now() - lastOrderAt < ORDER_COOLDOWN_MS) continue;
+    if (!forcedExit && Date.now() - (state.lastOrderAnyAt ?? 0) < MIN_ORDER_GAP_MS) continue;
 
     state.seq += 1;
     const clientOrderId = `mf1.${state.commit8}.${state.seq}`;
@@ -391,6 +398,7 @@ async function step(state) {
 
     if (state.dryRun) {
       state.lastOrderAt.set(symbol, Date.now());
+      state.lastOrderAnyAt = Date.now();
       state.ordersToday += 1;
       console.log(`[${new Date().toISOString()}] [dry-run] would ${orderRequest.side} ${orderRequest.notional ? `$${orderRequest.notional}` : orderRequest.qty} ${symbol} id=${clientOrderId} price=${price}`);
       continue;
@@ -410,6 +418,7 @@ async function step(state) {
     const orderId = accepted.receipt?.order_id ?? accepted.order?.id ?? '';
     const sizeDesc = orderRequest.notional ? `$${orderRequest.notional}` : orderRequest.qty;
     state.lastOrderAt.set(symbol, Date.now());
+    state.lastOrderAnyAt = Date.now();
     state.ordersToday += 1;
     console.log(`[${new Date().toISOString()}] ${orderRequest.side} ${sizeDesc} ${symbol} id=${clientOrderId} order=${orderId} status=${orderStatus}`);
   }
@@ -461,6 +470,7 @@ async function main() {
     // Starts at the clock, so a restarted bot never reuses a client_order_id (predicted.gg refuses a reused one).
     dryRun,
     lastOrderAt: new Map(),
+    lastOrderAnyAt: 0,
     dayKey: '',
     dayStartEquity: 0,
     peakEquity: 0,
@@ -473,7 +483,7 @@ async function main() {
     tokens: new Map(),
     nextLookup: 0,
   };
-  console.log(`Starting predicted-predictions-week-01 bot (asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',') || 'picked daily'}, commit8=${commit8}, maxPosFrac=${maxPosFrac}, dryRun=${dryRun})`);
+  console.log(`[${stamp()}] Starting predicted-predictions-week-01 bot (asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',') || 'picked daily'}, commit8=${commit8}, maxPosFrac=${maxPosFrac}, dryRun=${dryRun})`);
 
   while (true) {
     try {

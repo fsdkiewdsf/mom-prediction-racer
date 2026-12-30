@@ -26,7 +26,7 @@ DRY_RUN=1 node node/bot.mjs
 cd node && CT_API_KEY=... MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=... PREDICTED_AGENT_HANDLE=... node bind.mjs
 ```
 
-That writes the real `PREDICTED.json` (handle, order, receipt) at the repo root, replacing the placeholder. Never commit API keys; the sandbox entrypoint `main.ts` only copies `PREDICTED.json` to `/output/` and runs with no network and no secrets.
+That writes the real `PREDICTED.json` (handle, order, receipt) at the repo root, replacing the placeholder. Never commit API keys; the sandbox entrypoint `main.ts` validates `PREDICTED.json` before copying it to `/output/` — it parses the JSON and requires `handle`, `order.agent_id`, `receipt.signature` and `receipt.client_order_id`, cross-checks that `receipt.agent_id` matches `order.agent_id` and the client order ids agree, exits 1 on any mismatch, and prints a one-line handle/agent summary on success — and runs with no network and no secrets.
 
 ---
 
